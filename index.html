@@ -2263,10 +2263,49 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   if(gameState.onlineLog.length>250)gameState.onlineLog=gameState.onlineLog.slice(-250);
  }
 
+ // Registro eventi persistente su Supabase: il broadcast aggiorna subito gli altri
+ // client, mentre l'RPC rende l'evento recuperabile anche dopo disconnessione.
+ const sharedEventWrites=new Map();
+ function persistSharedGameEvent(message,eventId){
+  if(!room?.id||!userId||applyingRemote)return;
+  const roomId=room.id, id=String(eventId||('evt:'+Date.now()+':'+Math.random().toString(36).slice(2,9)));
+  if(sharedEventWrites.has(id))return sharedEventWrites.get(id);
+  const eventText=String(message??'').slice(0,1200);
+  const task=supa().rpc('business_append_game_event',{
+   p_room_id:roomId,p_event_id:id,p_event_text:eventText,
+   p_payload:{turn:Number(gameState?.turnNumber)||1,playerIndex:Number(gameState?.currentPlayerIndex)||0}
+  }).then(({error})=>{if(error)throw error;return true;}).catch(err=>{
+   console.warn('Evento condiviso non ancora registrato:',err);
+   // Conserva una coda locale limitata: il prossimo salvataggio/refresh può ritentare.
+   try{const q=JSON.parse(localStorage.getItem('businessPendingSharedEvents')||'[]');if(!q.some(x=>x.id===id)){q.push({id,roomId,message:eventText,payload:{turn:Number(gameState?.turnNumber)||1}});localStorage.setItem('businessPendingSharedEvents',JSON.stringify(q.slice(-300)));}}catch(_){}
+   return false;
+  }).finally(()=>sharedEventWrites.delete(id));
+  sharedEventWrites.set(id,task);return task;
+ }
+ async function flushPendingSharedEvents(){
+  if(!room?.id||!userId)return;
+  let q=[];try{q=JSON.parse(localStorage.getItem('businessPendingSharedEvents')||'[]');}catch(_){}
+  if(!Array.isArray(q)||!q.length)return;
+  const keep=[];
+  for(const item of q){
+   if(item.roomId!==room.id){keep.push(item);continue;}
+   try{const {error}=await supa().rpc('business_append_game_event',{p_room_id:room.id,p_event_id:String(item.id),p_event_text:String(item.message||'').slice(0,1200),p_payload:item.payload||{}});if(error)throw error;}
+   catch(_){keep.push(item);}
+  }
+  try{localStorage.setItem('businessPendingSharedEvents',JSON.stringify(keep.slice(-300)));}catch(_){}
+ }
+ async function loadSharedGameEvents(){
+  if(!room?.id||!userId)return;
+  const {data,error}=await supa().from('business_game_events').select('event_id,event_text,created_at').eq('room_id',room.id).order('created_at',{ascending:true}).limit(1000);
+  if(error){console.warn('Lettura registro eventi condiviso non riuscita:',error);return;}
+  (data||[]).forEach(item=>appendSharedHistory(item.event_text,item.event_id));
+  renderSharedHistory();
+ }
  function broadcastGameLog(message,eventId){
   if(!room?.id||!channel||!channelReady||applyingRemote||!userId)return;
   const text=String(message??'').slice(0,1200);
   channel.send({type:'broadcast',event:'game_log',payload:{sender:userId,eventId,message:text}}).catch(()=>{});
+  persistSharedGameEvent(text,eventId);
  }
 
  async function subscribe(){
@@ -2285,16 +2324,6 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
     if(row&&row.game_state){
      if(!isRoomPlaying())return;
      const ver=Number(row.version)||0;
-     // Non riapplicare al mittente la stessa scrittura mentre la RPC è ancora
-     // in corso: il realtime può arrivare prima della risposta di business_save_state.
-     if(loadedStateRoomId===room.id&&Number(persistInFlight)>0)return;
-     // Se è già arrivato il broadcast live di questa versione (o di una più
-     // recente), non sostituire lo stato e le finestre appena aggiornate con
-     // la copia DB duplicata o più vecchia.
-     if(loadedStateRoomId===room.id&&ver<=lastAppliedLiveVersion){
-      stateVersion=Math.max(stateVersion,ver);
-      return;
-     }
      if(loadedStateRoomId!==room.id||ver>stateVersion||(ver===stateVersion&&!gameState?.gameStarted)){
       gameLaunchedByHost=true;
       applyRemote(row);
@@ -2365,8 +2394,8 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
      // Dopo una riconnessione recupera stato, registro eventi e invii rimasti in coda.
      if(gameState?.gameStarted){
       loadState().catch(e=>console.warn('Recupero dopo riconnessione:',e));
-
-
+      loadSharedGameEvents().catch(e=>console.warn('Registro condiviso:',e));
+      flushPendingSharedEvents().catch(e=>console.warn('Coda eventi:',e));
      }
     }else if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'||status==='CLOSED'){
      channelReady=false;
@@ -2523,8 +2552,9 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
    }
    renderSharedHistory();
    enterBoardScreen();
-
+   loadSharedGameEvents().catch(e=>console.warn('Caricamento registro eventi:',e));
    restorePersistedMirroredUI();
+   refreshMirroredControlPermissions();
    resumeOnlineAuctionAfterState();
    showSynchronizedStarterResult();
    syncTurnModalForCurrentPlayer();
@@ -2557,6 +2587,10 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  // deve poter salvare e trasmettere le fasi intermedie dell'asta.
  function canControlCurrentOnlineAction(){
   if(isMyTurn())return true;
+  // Il possesso di una finestra NON autorizza a scrivere lo stato globale:
+  // uiMirrorWasOwner restava true anche dopo la chiusura della modale e poteva
+  // far sovrascrivere turni/pedine da un client non attivo. Le scelte remote
+  // arrivano al proprietario via game_ui_action_request senza questo bypass.
   const a=gameState?.onlineAuctionState;
   if(!room?.id||!a||!a.activeBidderId||a.phase==='conclusa')return false;
   const bidder=gameState?.players?.find(p=>String(p.id)===String(a.activeBidderId));
@@ -2699,7 +2733,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  // possiede la callback originale. Il turno d'asta è indipendente dal turno
  // del tabellone.
  const mirroredOverlayIds=['eventModal','wheelModalScreen','roadScreenModal','controlScreenModal','v22DrawOverlay'];
- let remoteUiApplying=false,uiMirrorTimer=null,lastUiMirrorSignature='',remoteUiOwnerByOverlay={};
+ let remoteUiApplying=false,uiMirrorTimer=null,lastUiMirrorSignature='',remoteUiOwnerByOverlay={},uiMirrorWasOwner=false;
  const remoteUiHandledActions=new Set();
  const mirrorRootRegistry=new Map();
  let mirrorObserver=null,mirrorBodyObserver=null,uiMirrorSeqBySender={};
@@ -2759,6 +2793,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  }
  function broadcastMirroredUI(){
   if(!room?.id||!channel||!channelReady||applyingRemote||remoteUiApplying||!gameState?.gameStarted||!userId||!canControlCurrentOnlineAction())return;
+  uiMirrorWasOwner=true;
   let overlays;
   try{overlays=buildUiMirrorPacket();}catch(e){console.warn('Lettura finestre online non riuscita:',e);return;}
   let signature;
@@ -2778,17 +2813,34 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   },90);
  }
  function remoteMayActHere(){
-  const current=gameState?.players?.[gameState?.currentPlayerIndex];
-  if(current&&current.type!=='bot'&&mySeat!==null&&Number(current.roomSeat)===Number(mySeat))return true;
-  // L'asta è un flusso autonomo: autorizza esclusivamente il miglior offerente
-  // indicato nello snapshot, senza dipendere dal testo/lingua della modale.
+  // Durante un'asta il controllo è esclusivo: il turno del tabellone non deve
+  // abilitare i pulsanti a un giocatore diverso da quello chiamato a offrire.
   const auction=gameState?.onlineAuctionState;
-  if(auction&&auction.phase!=='conclusa'&&auction.activeBidderId!==null&&auction.activeBidderId!==undefined){
-   const bidder=gameState?.players?.find(p=>String(p.id)===String(auction.activeBidderId));
-   if(bidder?.type==='bot'&&isHost())return true;
-   if(bidder&&bidder.type!=='bot'&&mySeat!==null&&Number(bidder.roomSeat)===Number(mySeat))return true;
+  if(auction&&auction.phase!=='conclusa'){
+   const bidderId=auction.activeBidderId;
+   if(bidderId===null||bidderId===undefined)return false;
+   const bidder=gameState?.players?.find(p=>String(p.id)===String(bidderId));
+   if(bidder?.type==='bot')return isHost();
+   return !!(bidder&&mySeat!==null&&Number(bidder.roomSeat)===Number(mySeat));
   }
-  return false;
+  const current=gameState?.players?.[gameState?.currentPlayerIndex];
+  return !!(current&&current.type!=='bot'&&mySeat!==null&&Number(current.roomSeat)===Number(mySeat));
+ }
+ function refreshMirroredControlPermissions(){
+  // Il pacchetto HTML può arrivare prima dello snapshot dell'asta. Quando poi
+  // arriva lo stato nuovo, il pacchetto ha già lo stesso seq e applyMirroredUI
+  // lo ignora: ricalcoliamo quindi i permessi senza richiedere un nuovo HTML.
+  const allowed=remoteMayActHere();
+  document.querySelectorAll('[data-business-mirror-root]').forEach(root=>{
+   root.querySelectorAll('button,input,select,textarea').forEach(control=>{
+    if(!control.dataset.businessRemoteControl)return;
+    if(control.dataset.businessOriginalDisabled===undefined){
+     control.dataset.businessOriginalDisabled=control.hasAttribute('disabled')?'1':'0';
+    }
+    control.disabled=!allowed||control.dataset.businessOriginalDisabled==='1';
+    control.setAttribute('aria-disabled',control.disabled?'true':'false');
+   });
+  });
  }
  function restorePersistedMirroredUI(){
   const packet=gameState?.onlineUiState;
@@ -2802,7 +2854,10 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   if(!packet||packet.sender===userId||String(packet.roomId)!==String(room?.id)||!Array.isArray(packet.overlays))return;
   const senderKey=String(packet.sender||'unknown');
   const mirrorSeq=Number(packet.seq)||0;
-  if(mirrorSeq&&mirrorSeq<=(uiMirrorSeqBySender[senderKey]||0))return;
+  if(mirrorSeq&&mirrorSeq<=(uiMirrorSeqBySender[senderKey]||0)){
+   refreshMirroredControlPermissions();
+   return;
+  }
   if(mirrorSeq)uiMirrorSeqBySender[senderKey]=mirrorSeq;
   remoteUiApplying=true;
   try{
@@ -2841,7 +2896,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
     });
    });
   }catch(err){console.warn('Impossibile mostrare la finestra remota:',err);}
-  finally{setTimeout(()=>{remoteUiApplying=false;},0);}
+  finally{setTimeout(()=>{remoteUiApplying=false;refreshMirroredControlPermissions();},0);}
  }
  function sendRemoteUiAction(overlay,control){
   const target=remoteUiOwnerByOverlay[overlay.id];
