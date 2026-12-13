@@ -1572,7 +1572,7 @@ window.setD12Value = window.setD12Value || function(value){
 (function initBoardTouch3D(){
  const vp=document.getElementById('boardViewport'), grid=document.getElementById('boardGrid');
  if(!vp||!grid)return;
- const initialZoom=0.74; let zoom=initialZoom, gesture=null;
+ const initialZoom=0.70; let zoom=initialZoom, gesture=null;
  const fitZoom=()=>{
    const w=grid.offsetWidth||grid.scrollWidth||1;
    const h=grid.offsetHeight||grid.scrollHeight||1;
@@ -2409,9 +2409,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
     originalOpenTurnModal(activePlayer);
    }
   }else{
-   // Non clonare né disabilitare il pulsante OK del giocatore attivo:
-   // sugli altri dispositivi compare soltanto una notifica autonoma di 2 secondi.
-   showBusinessTurnToast(activePlayer,turnKey);
+   const toast=$('businessTurnToast');if(toast)toast.style.display='none';
   }
  }
 
@@ -2629,12 +2627,8 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  function buildUiMirrorPacket(){
   return mirroredOverlayIds.map(id=>{
    const el=$(id);if(!el)return {id,missing:true};
-   // La finestra del turno è personale: gli altri dispositivi ricevono
-   // la propria notifica di due secondi, non il modal OK del giocatore attivo.
-   if(id==='eventModal'&&!el.classList.contains('hidden')){
-    const h=el.querySelector('#eventModalContent h2');
-    if(h&&/È IL TUO TURNO/i.test(h.textContent||''))return {id,skipTurnPrompt:true};
-   }
+   // Anche il riquadro del turno viene specchiato: sui dispositivi
+   // non attivi il pulsante OK sarà disabilitato localmente.
    return {id,className:el.className,style:el.getAttribute('style'),html:el.innerHTML};
   });
  }
@@ -2697,11 +2691,21 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
     if(typeof item.className==='string')el.className=item.className;
     if(item.style===null||item.style===undefined)el.removeAttribute('style');else el.setAttribute('style',String(item.style));
     if(typeof item.html==='string')el.innerHTML=item.html;
+    const turnHeading=el.querySelector('#eventModalContent h2');
+    const isTurnPrompt=item.id==='eventModal' && !!turnHeading && /È IL TUO TURNO/i.test(turnHeading.textContent||'');
     const isAuction= item.id==='eventModal' && typeof item.html==='string' && item.html.includes('aucCurrentBidText');
     const localPlayer=getLocalOnlineHumanPlayer();
+    if(isTurnPrompt){
+     const active=gameState?.players?.[gameState?.currentPlayerIndex];
+     const localTurn=!!(localPlayer&&active&&String(localPlayer.id)===String(active.id));
+     const ok=el.querySelector('#turnModalOkBtn');
+     if(!localTurn)turnHeading.textContent='🏁 È IL TURNO DI';
+     if(ok){ok.disabled=!localTurn;ok.setAttribute('aria-disabled',String(!localTurn));ok.style.pointerEvents=localTurn?'auto':'none';ok.style.opacity=localTurn?'':'0.45';if(!localTurn)ok.onclick=(ev)=>{ev.preventDefault();ev.stopPropagation();};}
+    }
     const canBid=!!(isAuction&&auction?.auctionId&&localPlayer&&String(localPlayer.id)===String(auction.activeBidderId));
     window.__businessCanBidHere=canBid;
     el.querySelectorAll('button,input,select,textarea').forEach(control=>{
+     if(isTurnPrompt&&control.id==='turnModalOkBtn')return;
      const sourceDisabled=control.dataset.businessFundsDisabled!==undefined?control.dataset.businessFundsDisabled==='1':!!control.disabled;
      control.dataset.businessSourceDisabled=sourceDisabled?'1':'0';
      control.disabled=true;control.setAttribute('aria-disabled','true');
@@ -3138,7 +3142,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
 
  document.addEventListener('click',function(e){
   if(!room||!gameState?.gameStarted||isMyTurn())return;
-  if(window.__businessCanBidHere&&e.target.closest('#humanAuctionControls button'))return;
+  if(window.__businessCanBidHere&&e.target.closest('#eventModalContent #aucOriginPriceBtn, #eventModalContent #aucRaise5Btn, #eventModalContent #aucRaise10Btn, #eventModalContent #aucPassBtn, #humanAuctionControls button'))return;
   if(e.target.closest('#businessOnlineScreen'))return;
   if(e.target.closest('#pausePlayToggleBtnTop'))return;
   const btn=e.target.closest('button');
