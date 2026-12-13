@@ -2642,11 +2642,37 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   if(!room?.id||!channel||!channelReady||applyingRemote||remoteUiApplying||!gameState?.gameStarted||!userId)return;
   let overlays;
   try{overlays=buildUiMirrorPacket();}catch(_){return;}
+  const auctionActive=overlays.some(x=>x&&x.id==='eventModal'&&typeof x.html==='string'&&x.html.includes('aucCurrentBidText'));
+  const auctionMeta=auctionActive?{auctionId:window.__businessAuctionId||null,mode:window.__businessAuctionMode||null,activeBidderId:window.__businessAuctionActiveBidderId??null,authority:userId}:null;
   let signature;
-  try{signature=JSON.stringify(overlays);}catch(_){return;}
+  try{signature=JSON.stringify({overlays,auction:auctionMeta});}catch(_){return;}
   if(signature===lastUiMirrorSignature)return;
   lastUiMirrorSignature=signature;
-  const auctionActive=overlays.some(x=>x&&x.id==='eventModal'&&typeof x.html==='string'&&x.html.includes('aucCurrentBidText')); const auctionMeta=auctionActive?{auctionId:window.__businessAuctionId||null,mode:window.__businessAuctionMode||null,activeBidderId:window.__businessAuctionActiveBidderId??null,authority:userId}:null; channel.send({type:'broadcast',event:'game_ui_mirror',payload:{sender:userId,roomId:room.id,overlays,auction:auctionMeta}}).catch(err=>console.warn('Sincronizzazione finestre non riuscita:',err));
+  channel.send({type:'broadcast',event:'game_ui_mirror',payload:{sender:userId,roomId:room.id,overlays,auction:auctionMeta}}).catch(err=>console.warn('Sincronizzazione finestre non riuscita:',err));
+ }
+ // Risolve il giocatore umano collegato a questo dispositivo usando prima
+ // l'identificativo utente della stanza e poi il posto assegnato. Questo evita
+ // che un partecipante veda l'asta ma resti bloccato se roomSeat non è ancora
+ // stato riallineato sul dispositivo che sta osservando.
+ function getLocalOnlineHumanPlayer(){
+  if(!Array.isArray(gameState?.players))return null;
+  const membership=Array.isArray(roomPlayers)?roomPlayers.find(p=>String(p?.user_id||'')===String(userId||'')):null;
+  const seat=membership?.seat!==undefined&&membership?.seat!==null?Number(membership.seat):(mySeat!==null&&mySeat!==undefined?Number(mySeat):null);
+  return gameState.players.find(p=>p&&p.type!=='bot'&&!p.isRoomBot&&(
+   (p.roomUserId&&String(p.roomUserId)===String(userId||'')) ||
+   (seat!==null&&Number.isFinite(seat)&&p.roomSeat!==undefined&&p.roomSeat!==null&&Number(p.roomSeat)===seat)
+  ))||null;
+ }
+ function getAuctionRoomMember(player){
+  if(!player||!Array.isArray(roomPlayers))return null;
+  if(player.roomUserId){
+   const byUser=roomPlayers.find(p=>String(p.user_id||'')===String(player.roomUserId));
+   if(byUser)return byUser;
+  }
+  if(player.roomSeat!==undefined&&player.roomSeat!==null){
+   return roomPlayers.find(p=>Number(p.seat)===Number(player.roomSeat))||null;
+  }
+  return null;
  }
  function applyMirroredUI(packet){
   if(!packet||packet.sender===userId||String(packet.roomId)!==String(room?.id)||!Array.isArray(packet.overlays))return;
@@ -2672,7 +2698,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
     if(item.style===null||item.style===undefined)el.removeAttribute('style');else el.setAttribute('style',String(item.style));
     if(typeof item.html==='string')el.innerHTML=item.html;
     const isAuction= item.id==='eventModal' && typeof item.html==='string' && item.html.includes('aucCurrentBidText');
-    const localPlayer=Array.isArray(gameState?.players)?gameState.players.find(p=>p&&p.type!=='bot'&&Number(p.roomSeat)===Number(mySeat)):null;
+    const localPlayer=getLocalOnlineHumanPlayer();
     const canBid=!!(isAuction&&auction?.auctionId&&localPlayer&&String(localPlayer.id)===String(auction.activeBidderId));
     window.__businessCanBidHere=canBid;
     el.querySelectorAll('button,input,select,textarea').forEach(control=>{
@@ -2722,7 +2748,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
 
  window.__businessSyncAuctionLocalControls=function(){
   const controls=$('humanAuctionControls');if(!controls)return;
-  const localPlayer=Array.isArray(gameState?.players)?gameState.players.find(p=>p&&p.type!=='bot'&&Number(p.roomSeat)===Number(mySeat)):null;
+  const localPlayer=getLocalOnlineHumanPlayer();
   const canBid=!!(localPlayer&&String(localPlayer.id)===String(window.__businessAuctionActiveBidderId));
   window.__businessCanBidHere=canBid;
   // Esegui dopo refreshAuctionButtons: conserva separatamente il controllo
@@ -2746,7 +2772,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   if(String(item.playerId||'')!==String(window.__businessAuctionActiveBidderId||''))return;
   const player=gameState?.players?.find(p=>p&&String(p.id)===String(item.playerId));
   if(!player||player.type==='bot'||player.bankrupt)return;
-  const roomMember=roomPlayers.find(p=>Number(p.seat)===Number(player.roomSeat));
+  const roomMember=getAuctionRoomMember(player);
   if(!roomMember||String(roomMember.user_id)!==String(item.sender))return;
   const mode=window.__businessAuctionMode;
   if(item.action==='base'){
