@@ -2716,7 +2716,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  }
  async function sendRemoteAuctionAction(action,amount,control){
   if(!channel||!channelReady){setRemoteAuctionSendStatus('Connessione non pronta: offerta non inviata.',true);return false;}
-  if(!window.__businessRemoteAuctionAuthority||!window.__businessRemoteAuctionId||!window.__businessRemoteAuctionActiveBidderId){setRemoteAuctionSendStatus('Dati dell’asta incompleti: aggiorna la partita.',true);return false;}
+  if(!window.__businessRemoteAuctionAuthority||!window.__businessRemoteAuctionId||window.__businessRemoteAuctionActiveBidderId===null||window.__businessRemoteAuctionActiveBidderId===undefined){setRemoteAuctionSendStatus('Dati dell’asta incompleti: aggiorna la partita.',true);return false;}
   if(control?.disabled)return false;
   if(control)control.disabled=true;
   remoteUiApplying=true;
@@ -2873,7 +2873,8 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  function handleRemoteAuctionAction(item){
   if(!item||item.target!==userId||!room?.id||!channelReady)return;
   if(String(item.auctionId||'')!==String(window.__businessAuctionId||''))return;
-  if(String(item.playerId||'')!==String(window.__businessAuctionActiveBidderId||''))return;
+  if(item.playerId===null||item.playerId===undefined||window.__businessAuctionActiveBidderId===null||window.__businessAuctionActiveBidderId===undefined)return;
+  if(String(item.playerId)!==String(window.__businessAuctionActiveBidderId))return;
   if(typeof bindPlayersToRoomSeats==='function')bindPlayersToRoomSeats();
   const player=gameState?.players?.find(p=>p&&String(p.id)===String(item.playerId));
   if(!player||player.type==='bot'||player.bankrupt)return;
