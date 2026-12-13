@@ -2037,9 +2037,14 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   const used=new Set();
   gameState.players.forEach((p,i)=>{
    if(p.type==='bot'||p.isRoomBot){p.type='bot';p.roomSeat=null;p.roomUserId=null;return;}
-   let rp=Number.isFinite(Number(p.roomSeat))
-    ? roomPlayers.find(x=>Number(x.seat)===Number(p.roomSeat)&&!used.has(x.user_id))
+   // L'ID utente è il legame più affidabile; il posto viene usato solo
+   // come ripiego e solo se è davvero valorizzato (Number(null) sarebbe 0).
+   let rp=p.roomUserId
+    ? roomPlayers.find(x=>String(x.user_id)===String(p.roomUserId)&&!used.has(x.user_id))
     : null;
+   if(!rp&&p.roomSeat!==undefined&&p.roomSeat!==null&&Number.isFinite(Number(p.roomSeat))){
+    rp=roomPlayers.find(x=>Number(x.seat)===Number(p.roomSeat)&&!used.has(x.user_id))||null;
+   }
    if(!rp){
     const sameName=roomPlayers.filter(x=>x.player_name===p.name&&!used.has(x.user_id));
     if(sameName.length===1)rp=sameName[0];
@@ -2051,7 +2056,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
     if(Number.isFinite(seat))p.roomSeat=seat;
     p.roomUserId=rp.user_id||null;
     p.name=rp.player_name||p.name||('Giocatore '+(i+1));
-   }else if(!Number.isFinite(Number(p.roomSeat))){
+   }else if(p.roomSeat===undefined||p.roomSeat===null||!Number.isFinite(Number(p.roomSeat))){
     p.roomSeat=i;
    }
    p.type='human';
@@ -2637,7 +2642,11 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   let overlays;
   try{overlays=buildUiMirrorPacket();}catch(_){return;}
   const auctionActive=overlays.some(x=>x&&x.id==='eventModal'&&typeof x.html==='string'&&x.html.includes('aucCurrentBidText'));
-  const auctionMeta=auctionActive?{auctionId:window.__businessAuctionId||null,mode:window.__businessAuctionMode||null,activeBidderId:window.__businessAuctionActiveBidderId??null,authority:userId}:null;
+  if(auctionActive&&typeof bindPlayersToRoomSeats==='function')bindPlayersToRoomSeats();
+  const activeAuctionPlayer=auctionActive?gameState.players.find(p=>p&&String(p.id)===String(window.__businessAuctionActiveBidderId??'')):null;
+  const activeAuctionMember=activeAuctionPlayer&&typeof getAuctionRoomMember==='function'?getAuctionRoomMember(activeAuctionPlayer):null;
+  const activeBidderUserId=activeAuctionMember?.user_id||activeAuctionPlayer?.roomUserId||null;
+  const auctionMeta=auctionActive?{auctionId:window.__businessAuctionId||null,mode:window.__businessAuctionMode||null,activeBidderId:window.__businessAuctionActiveBidderId??null,activeBidderUserId,authority:userId}:null;
   let signature;
   try{signature=JSON.stringify({overlays,auction:auctionMeta});}catch(_){return;}
   if(signature===lastUiMirrorSignature)return;
@@ -2649,24 +2658,59 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  // che un partecipante veda l'asta ma resti bloccato se roomSeat non è ancora
  // stato riallineato sul dispositivo che sta osservando.
  function getLocalOnlineHumanPlayer(){
-  if(!Array.isArray(gameState?.players))return null;
-  const membership=Array.isArray(roomPlayers)?roomPlayers.find(p=>String(p?.user_id||'')===String(userId||'')):null;
-  const seat=membership?.seat!==undefined&&membership?.seat!==null?Number(membership.seat):(mySeat!==null&&mySeat!==undefined?Number(mySeat):null);
-  return gameState.players.find(p=>p&&p.type!=='bot'&&!p.isRoomBot&&(
-   (p.roomUserId&&String(p.roomUserId)===String(userId||'')) ||
-   (seat!==null&&Number.isFinite(seat)&&p.roomSeat!==undefined&&p.roomSeat!==null&&Number(p.roomSeat)===seat)
-  ))||null;
+  if(!Array.isArray(gameState?.players)||!userId)return null;
+  // Prima corrispondenza esatta dell'account: è l'identità autorevole.
+  // Il seat è soltanto un ripiego se lo snapshot non contiene ancora roomUserId.
+  const byAccount=gameState.players.find(p=>p&&p.type!=='bot'&&!p.isRoomBot&&p.roomUserId&&String(p.roomUserId)===String(userId));
+  if(byAccount)return byAccount;
+  const membership=Array.isArray(roomPlayers)?roomPlayers.find(p=>String(p?.user_id||'')===String(userId)):null;
+  const rawSeat=membership?.seat!==undefined&&membership?.seat!==null?membership.seat:(mySeat!==null&&mySeat!==undefined?mySeat:null);
+  const seat=rawSeat===null?null:Number(rawSeat);
+  if(seat!==null&&Number.isFinite(seat)){
+   const bySeat=gameState.players.find(p=>p&&p.type!=='bot'&&!p.isRoomBot&&p.roomSeat!==undefined&&p.roomSeat!==null&&Number(p.roomSeat)===seat);
+   if(bySeat)return bySeat;
+  }
+  return null;
  }
  function getAuctionRoomMember(player){
   if(!player||!Array.isArray(roomPlayers))return null;
+  // Anche qui l'account prevale sul seat, che può essere temporaneamente stale.
   if(player.roomUserId){
    const byUser=roomPlayers.find(p=>String(p.user_id||'')===String(player.roomUserId));
    if(byUser)return byUser;
   }
-  if(player.roomSeat!==undefined&&player.roomSeat!==null){
-   return roomPlayers.find(p=>Number(p.seat)===Number(player.roomSeat))||null;
+  if(player.roomSeat!==undefined&&player.roomSeat!==null&&Number.isFinite(Number(player.roomSeat))){
+   const bySeat=roomPlayers.find(p=>p?.seat!==undefined&&p?.seat!==null&&Number(p.seat)===Number(player.roomSeat));
+   if(bySeat)return bySeat;
   }
   return null;
+ }
+ function setRemoteAuctionSendStatus(message,isError=false){
+  const content=$('eventModalContent');if(!content)return;
+  let status=$('remoteAuctionSendStatus');
+  if(!status){status=document.createElement('div');status.id='remoteAuctionSendStatus';status.className='text-xs font-bold mt-2';content.appendChild(status);}
+  status.textContent=message;
+  status.style.color=isError?'#fca5a5':'#7dd3fc';
+ }
+ async function sendRemoteAuctionAction(action,amount,control){
+  if(!channel||!channelReady){setRemoteAuctionSendStatus('Connessione non pronta: offerta non inviata.',true);return false;}
+  if(!window.__businessRemoteAuctionAuthority||!window.__businessRemoteAuctionId||!window.__businessRemoteAuctionActiveBidderId){setRemoteAuctionSendStatus('Dati dell’asta incompleti: aggiorna la partita.',true);return false;}
+  if(control?.disabled)return false;
+  if(control)control.disabled=true;
+  remoteUiApplying=true;
+  setRemoteAuctionSendStatus('Invio dell’offerta in corso…');
+  try{
+   const result=await channel.send({type:'broadcast',event:'game_auction_action',payload:{sender:userId,target:window.__businessRemoteAuctionAuthority,auctionId:window.__businessRemoteAuctionId,playerId:window.__businessRemoteAuctionActiveBidderId,action,amount}});
+   if(result!=='ok')throw new Error('Realtime ha restituito: '+String(result));
+   setRemoteAuctionSendStatus('Offerta trasmessa. Attendo l’aggiornamento dell’asta…');
+   if(control)setTimeout(()=>{if(control.isConnected&&control.disabled){control.disabled=false;setRemoteAuctionSendStatus('Non è ancora arrivato l’aggiornamento dell’asta. Puoi riprovare.',true);}},5000);
+   return true;
+  }catch(err){
+   console.error('Invio offerta asta non riuscito:',err);
+   setRemoteAuctionSendStatus('Invio non riuscito: '+(err?.message||'errore di connessione')+'. Riprova.',true);
+   if(control)control.disabled=false;
+   return false;
+  }finally{setTimeout(()=>{remoteUiApplying=false;},0);}
  }
  function applyMirroredUI(packet){
   if(!packet||packet.sender===userId||String(packet.roomId)!==String(room?.id)||!Array.isArray(packet.overlays))return;
@@ -2694,6 +2738,10 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
     const turnHeading=el.querySelector('#eventModalContent h2');
     const isTurnPrompt=item.id==='eventModal' && !!turnHeading && /È IL TUO TURNO/i.test(turnHeading.textContent||'');
     const isAuction= item.id==='eventModal' && typeof item.html==='string' && item.html.includes('aucCurrentBidText');
+    // Riallinea sempre i giocatori agli account/seat della stanza prima di
+    // decidere chi può intervenire nell'asta: lo snapshot live può arrivare
+    // prima del pacchetto della finestra e contenere i soli roomSeat.
+    if(isAuction&&typeof bindPlayersToRoomSeats==='function')bindPlayersToRoomSeats();
     const localPlayer=getLocalOnlineHumanPlayer();
     if(isTurnPrompt){
      const active=gameState?.players?.[gameState?.currentPlayerIndex];
@@ -2702,30 +2750,17 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
      if(!localTurn)turnHeading.textContent='🏁 È IL TURNO DI';
      if(ok){ok.disabled=!localTurn;ok.setAttribute('aria-disabled',String(!localTurn));ok.style.pointerEvents=localTurn?'auto':'none';ok.style.opacity=localTurn?'':'0.45';if(!localTurn)ok.onclick=(ev)=>{ev.preventDefault();ev.stopPropagation();};}
     }
-    const canBid=!!(isAuction&&auction?.auctionId&&localPlayer&&String(localPlayer.id)===String(auction.activeBidderId));
+    // Il diritto di offerta è determinato dalla pedina attiva associata al
+    // seat locale. L'eventuale user_id nello snapshot è solo metadato: se è
+    // vecchio/non aggiornato non deve disabilitare tutti i pulsanti.
+    const canBid=!!(isAuction&&auction?.auctionId&&localPlayer&&
+     String(localPlayer.id)===String(auction.activeBidderId??''));
     window.__businessCanBidHere=canBid;
     el.querySelectorAll('button,input,select,textarea').forEach(control=>{
      if(isTurnPrompt&&control.id==='turnModalOkBtn')return;
      const sourceDisabled=control.dataset.businessFundsDisabled!==undefined?control.dataset.businessFundsDisabled==='1':!!control.disabled;
      control.dataset.businessSourceDisabled=sourceDisabled?'1':'0';
      control.disabled=true;control.setAttribute('aria-disabled','true');
-     if(isAuction&&canBid&&['aucOriginPriceBtn','aucRaise5Btn','aucRaise10Btn','aucPassBtn'].includes(control.id)){
-      // Ripristina la condizione originale (ad esempio saldo insufficiente), poi inoltra l'azione al banditore.
-      control.disabled=sourceDisabled;control.setAttribute('aria-disabled',String(sourceDisabled));
-      control.style.pointerEvents='auto';control.style.opacity='';
-      control.onclick=(ev)=>{
-       ev.preventDefault();ev.stopPropagation();
-       if(control.disabled||!channel||!channelReady)return;
-       const id=control.id;let action='';let amount=0;
-       if(id==='aucOriginPriceBtn')action='base';
-       else if(id==='aucRaise5Btn'){action='raise';amount=5;}
-       else if(id==='aucRaise10Btn'){action='raise';amount=10;}
-       else if(id==='aucPassBtn')action='pass';
-       if(!action)return;
-       channel.send({type:'broadcast',event:'game_auction_action',payload:{sender:userId,target:window.__businessRemoteAuctionAuthority,auctionId:window.__businessRemoteAuctionId,playerId:localPlayer.id,action,amount}}).catch(err=>console.warn('Invio offerta asta non riuscito:',err));
-       remoteUiApplying=true;control.disabled=true;setTimeout(()=>{remoteUiApplying=false;},0);
-      };
-     }
     });
     el.querySelectorAll('*').forEach(node=>{
      Array.from(node.attributes||[]).forEach(attr=>{if(/^on/i.test(attr.name))node.removeAttribute(attr.name);});
@@ -2735,13 +2770,12 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
      el.querySelectorAll('#aucOriginPriceBtn,#aucRaise5Btn,#aucRaise10Btn,#aucPassBtn').forEach(control=>{
       const wasDisabled=control.dataset.businessSourceDisabled==='1';
       control.disabled=wasDisabled;control.setAttribute('aria-disabled',String(wasDisabled));
-      control.style.pointerEvents='auto';control.style.opacity='';
-      control.onclick=(ev)=>{
-       ev.preventDefault();ev.stopPropagation();if(control.disabled||!channel||!channelReady)return;
+      control.style.pointerEvents=wasDisabled?'none':'auto';control.style.opacity=wasDisabled?'.45':'';
+      control.onclick=async(ev)=>{
+       ev.preventDefault();ev.stopPropagation();if(control.disabled)return;
        const id=control.id;const action=id==='aucPassBtn'?'pass':id==='aucOriginPriceBtn'?'base':'raise';
        const amount=id==='aucRaise10Btn'?10:id==='aucRaise5Btn'?5:0;
-       channel.send({type:'broadcast',event:'game_auction_action',payload:{sender:userId,target:window.__businessRemoteAuctionAuthority,auctionId:window.__businessRemoteAuctionId,playerId:localPlayer.id,action,amount}}).catch(err=>console.warn('Invio offerta asta non riuscito:',err));
-       remoteUiApplying=true;control.disabled=true;setTimeout(()=>{remoteUiApplying=false;},0);
+       await sendRemoteAuctionAction(action,amount,control);
       };
      });
     }
@@ -2753,7 +2787,12 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  window.__businessSyncAuctionLocalControls=function(){
   const controls=$('humanAuctionControls');if(!controls)return;
   const localPlayer=getLocalOnlineHumanPlayer();
-  const canBid=!!(localPlayer&&String(localPlayer.id)===String(window.__businessAuctionActiveBidderId));
+  const activeBidder=gameState?.players?.find(p=>p&&String(p.id)===String(window.__businessAuctionActiveBidderId??''));
+  const activeMember=activeBidder?getAuctionRoomMember(activeBidder):null;
+  const activeBidderUserId=activeMember?.user_id||activeBidder?.roomUserId||null;
+  // Il seat/playerId decide chi può agire; il controllo del mittente viene
+  // comunque ripetuto dal banditore in handleRemoteAuctionAction.
+  const canBid=!!(localPlayer&&String(localPlayer.id)===String(window.__businessAuctionActiveBidderId??''));
   window.__businessCanBidHere=canBid;
   // Esegui dopo refreshAuctionButtons: conserva separatamente il controllo
   // del saldo, ma impedisce al banditore di offrire al posto di un altro.
@@ -2779,10 +2818,12 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   if(!item||item.target!==userId||!room?.id||!channelReady)return;
   if(String(item.auctionId||'')!==String(window.__businessAuctionId||''))return;
   if(String(item.playerId||'')!==String(window.__businessAuctionActiveBidderId||''))return;
+  if(typeof bindPlayersToRoomSeats==='function')bindPlayersToRoomSeats();
   const player=gameState?.players?.find(p=>p&&String(p.id)===String(item.playerId));
   if(!player||player.type==='bot'||player.bankrupt)return;
   const roomMember=getAuctionRoomMember(player);
-  if(!roomMember||String(roomMember.user_id)!==String(item.sender))return;
+  const expectedBidderUserId=roomMember?.user_id||player.roomUserId||null;
+  if(!expectedBidderUserId||String(expectedBidderUserId)!==String(item.sender))return;
   const mode=window.__businessAuctionMode;
   if(item.action==='base'){
    if(mode==='free'&&typeof window.humanClaimFreeAuctionBase==='function')window.humanClaimFreeAuctionBase();
