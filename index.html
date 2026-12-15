@@ -2407,6 +2407,22 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   lastSeenTurnKey=turnKey;
   const titleEl=$('eventModalContent')?.querySelector('h2');
   const isTurnPrompt=!!(titleEl&&/È IL TUO TURNO/i.test(titleEl.textContent||''));
+  if(activePlayer.type==='bot'){
+   // [FIX TURNO BOT] Nessun "È IL TUO TURNO" per un bot: l'host lo fa giocare
+   // (se non l'ha già avviato il proprio fine turno), gli altri guardano.
+   if(canAct){
+    if(isTurnPrompt&&modal&&!modal.classList.contains('hidden')){modal.classList.add('hidden');modal.classList.remove('flex');}
+    setTimeout(()=>{
+     const cur=gameState?.players?.[gameState?.currentPlayerIndex];
+     const key=`${gameState?.turnNumber||1}:${gameState?.currentPlayerIndex}`;
+     if(!cur||cur.type!=='bot'||String(cur.id)!==String(activePlayer.id)||key!==turnKey)return;
+     if(window.__businessBotStartedTurnKey===turnKey)return;
+     if(gameState.isPaused||gameState.turnHasRolled||gameState.isBusy||!isMyTurn())return;
+     window.botTurnSequence(cur);
+    },1200);
+   }
+   return;
+  }
   if(canAct){
    const toast=$('businessTurnToast');if(toast)toast.style.display='none';
    // L'OK originale resta sul dispositivo del giocatore che deve agire.
@@ -2599,6 +2615,24 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   window.__businessOnlineTurnModalHook=true;
  }
 
+ // [FIX TURNO BOT] Il turno di un bot va eseguito soltanto dal dispositivo
+ // dell'host. Prima lo faceva partire anche il dispositivo del giocatore che
+ // aveva appena finito il turno: il bot si muoveva lì, mentre l'host restava
+ // fermo su "È IL TUO TURNO" e la partita si bloccava alla prima finestra.
+ const originalBotTurnSequence=typeof botTurnSequence==='function'?botTurnSequence:window.botTurnSequence;
+ if(typeof originalBotTurnSequence==='function'&&!window.__businessOnlineBotHook){
+  window.botTurnSequence=function(bot){
+   if(room&&gameState?.gameStarted){
+    if(!isMyTurn())return;
+    const cur=gameState.players?.[gameState.currentPlayerIndex];
+    if(!bot||!cur||cur.type!=='bot'||String(cur.id)!==String(bot.id))return;
+    window.__businessBotStartedTurnKey=`${gameState.turnNumber||1}:${gameState.currentPlayerIndex}`;
+   }
+   return originalBotTurnSequence.apply(this,arguments);
+  };
+  window.__businessOnlineBotHook=true;
+ }
+
  // Avvolge runStarterSlotAnimation affinché l'estrazione iniziale sia condivisa e sincronizzata.
  if(typeof originalSlotAnim==='function'&&!window.__businessOnlineSlotHook){
   window.runStarterSlotAnimation=function(onStarterChosen){
@@ -2646,7 +2680,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  // anche sui dispositivi che stanno osservando. I controlli remoti sono solo
  // visuali: le decisioni restano al giocatore di turno.
  const mirroredOverlayIds=['eventModal','v22DrawOverlay'];
- let remoteUiApplying=false,uiMirrorTimer=null,lastUiMirrorSignature='';
+ let remoteUiApplying=false,uiMirrorTimer=null,lastUiMirrorSignature='',lastAppliedMirrorSig='';
  function buildUiMirrorPacket(){
   return mirroredOverlayIds.map(id=>{
    const el=$(id);if(!el)return {id,missing:true};
@@ -2655,8 +2689,14 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
    return {id,className:el.className,style:el.getAttribute('style'),html:el.innerHTML};
   });
  }
- function broadcastMirroredUI(){
+ function broadcastMirroredUI(isHeartbeat){
   if(!room?.id||!channel||!channelReady||applyingRemote||remoteUiApplying||!gameState?.gameStarted||!userId)return;
+  // [FIX TURNO] Le finestre condivise le trasmette solo chi ha il turno
+  // (più una breve coda per far arrivare la chiusura dell'ultima finestra).
+  // Prima anche gli altri dispositivi ritrasmettevano la loro copia e
+  // potevano nascondere o sostituire la finestra di chi stava giocando.
+  if(isMyTurn())window.__businessLastTurnOwnedAt=Date.now();
+  else if(Date.now()-(window.__businessLastTurnOwnedAt||0)>3500)return;
   let overlays;
   try{overlays=buildUiMirrorPacket();}catch(_){return;}
   const auctionActive=overlays.some(x=>x&&x.id==='eventModal'&&typeof x.html==='string'&&x.html.includes('aucCurrentBidText'));
@@ -2673,7 +2713,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   try{signature=JSON.stringify({overlays,auction:auctionMeta});}catch(_){return;}
   if(signature===lastUiMirrorSignature)return;
   lastUiMirrorSignature=signature;
-  channel.send({type:'broadcast',event:'game_ui_mirror',payload:{sender:userId,roomId:room.id,overlays,auction:auctionMeta}}).catch(err=>console.warn('Sincronizzazione finestre non riuscita:',err));
+  channel.send({type:'broadcast',event:'game_ui_mirror',payload:{sender:userId,roomId:room.id,overlays,auction:auctionMeta,heartbeat:isHeartbeat===true}}).catch(err=>console.warn('Sincronizzazione finestre non riuscita:',err));
  }
  // Risolve il giocatore umano collegato a questo dispositivo usando prima
  // l'identificativo utente della stanza e poi il posto assegnato. Questo evita
@@ -2746,6 +2786,9 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  }
  function applyMirroredUI(packet){
   if(!packet||packet.sender===userId||String(packet.roomId)!==String(room?.id)||!Array.isArray(packet.overlays))return;
+  // [FIX TURNO] Chi ha il turno mostra le proprie finestre: nessuna copia
+  // arrivata da un altro dispositivo deve sovrascriverle.
+  if(gameState?.gameStarted&&isMyTurn())return;
   remoteUiApplying=true;
   try{
    const auction=packet.auction||null;
@@ -2771,6 +2814,12 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
    // dell'asta (eventModal). Prima veniva ricalcolato anche per il riquadro
    // delle carte (v22DrawOverlay), che lo rimetteva sempre a false.
    let canBidHere=hasEventModal?false:!!window.__businessCanBidHere;
+   // [FIX SFARFALLIO] Una ritrasmissione di controllo identica a quanto già
+   // mostrato non deve ridisegnare la finestra (ripartirebbero le animazioni).
+   let mirrorSig='';
+   try{mirrorSig=JSON.stringify({o:packet.overlays,a:auction?String(auction.stepKey||''):null});}catch(_){mirrorSig='';}
+   if(packet.heartbeat===true&&mirrorSig&&mirrorSig===lastAppliedMirrorSig)return;
+   if(!protectLocalAuction)lastAppliedMirrorSig=mirrorSig;
    packet.overlays.forEach(item=>{
     if(!item||item.missing)return;
     if(item.id==='eventModal'&&protectLocalAuction)return;
@@ -2911,11 +2960,12 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  // [FIX ASTA] I messaggi broadcast non sono garantiti: durante un'asta aperta
  // il banditore ritrasmette periodicamente la finestra e il passo corrente.
  setInterval(()=>{
+  if(room?.id&&gameState?.gameStarted&&isMyTurn())window.__businessLastTurnOwnedAt=Date.now();
   if(!room?.id||!channel||!channelReady)return;
   // Anche per alcuni secondi dopo la chiusura, così chi ha perso un pacchetto
   // riceve comunque l'esito dell'asta.
   const recentlyEnded=window.__businessAuctionEndedAt&&Date.now()-window.__businessAuctionEndedAt<10000&&window.__businessAuctionAuthorityId===userId;
-  if(localAuctionLive()||recentlyEnded){lastUiMirrorSignature='';broadcastMirroredUI();}
+  if(localAuctionLive()||recentlyEnded){lastUiMirrorSignature='';broadcastMirroredUI(true);}
  },1500);
  function startUiMirror(){
   const observe=(send=true)=>{
@@ -2941,6 +2991,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  // In online aggiungiamo soltanto il segnale di inizio, prima dell'animazione.
  if(typeof originalHumanRollD12==='function'&&!window.__businessDiceStartHook){
   window.humanRollD12=function(){
+   if(room&&gameState?.gameStarted&&!isMyTurn())return;
    const player=gameState?.players?.[gameState?.currentPlayerIndex];
    if(room&&gameState?.gameStarted&&isMyTurn()&&player&&!player.bankrupt&&!(player.inJailTurns||0)&&!gameState.isRolling&&!gameState.isBusy&&!gameState.turnHasRolled){
     if(typeof window.__businessBroadcastDiceStart==='function')window.__businessBroadcastDiceStart();
