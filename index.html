@@ -3009,8 +3009,18 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   });
   channel.send({type:'broadcast',event:'game_fx_mirror',payload:{sender:userId,roomId:room.id,items}}).catch(()=>{});
  }
+ // [FIX RUOTA BLOCCATA] La vista da spettatore modifica la finestra (pulsanti
+ // disattivati, scritta "Gira …"): appena finisce va rimesso il contenuto
+ // originale, altrimenti al proprio turno il pulsante non funziona più.
+ function restoreFxPristine(id){
+  const el=$(id);
+  if(el&&typeof el.__fxPristine==='string'){el.innerHTML=el.__fxPristine;delete el.__fxPristine;}
+  fxLastHtml[id]=null;
+ }
+ window.__businessRestoreFx=()=>fxOverlayIds.forEach(restoreFxPristine);
  function hideFxSpectator(){
   fxOverlayIds.forEach(id=>{const el=$(id);if(el&&!el.classList.contains('hidden')){el.classList.add('hidden');el.classList.remove('flex');}});
+  fxOverlayIds.forEach(restoreFxPristine);
   try{playSoundSiren(false);}catch(_){}
   clearInterval(fxSpinTick);
  }
@@ -3024,7 +3034,9 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
    const wasHidden=el.classList.contains('hidden');
    const visible=!String(item.className||'').split(/\s+/).includes('hidden');
    el.className=item.className||'';
-   if(visible)anyVisible=true;
+   if(!visible){restoreFxPristine(item.id);return;}
+   anyVisible=true;
+   if(typeof el.__fxPristine!=='string')el.__fxPristine=el.innerHTML;
    const plain=fxHtmlWithoutRotation(item.html);
    if(fxLastHtml[item.id]!==plain||wasHidden&&visible){
     fxLastHtml[item.id]=plain;
@@ -3056,6 +3068,17 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   if(anyVisible)fxSpectatorTimer=setTimeout(hideFxSpectator,20000);
  }
  window.__businessHideFxSpectator=hideFxSpectator;
+ ['proceedOpenWheelModal','proceedOpenControlModal'].forEach(name=>{
+  const original=window[name];
+  if(typeof original!=='function'||original.__businessFxSafe)return;
+  const wrapped=function(){
+   clearTimeout(fxSpectatorTimer);
+   fxOverlayIds.forEach(restoreFxPristine);
+   return original.apply(this,arguments);
+  };
+  wrapped.__businessFxSafe=true;
+  window[name]=wrapped;
+ });
  function startFxMirror(){
   const observe=()=>{
    fxOverlayIds.forEach(id=>{
