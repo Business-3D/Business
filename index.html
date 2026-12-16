@@ -2265,8 +2265,12 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   window.__businessResultNoticeTimer=setTimeout(()=>{if(box)box.style.display='none';},4200);
  }
  function maybeShowRemoteResultNotice(message){
-  const m=String(message||'');
-  if(/\[(?:RUOTA|RUOTA TASSE|BORSA|CONTROLLO|CARABINIERI|FINANZA)\]/i.test(m))showOnlineResultNotice(m);
+  // [FIX SOVRAPPOSIZIONE] Ruote, Asta, Borsa, Tasse, Carabinieri e Finanza
+  // ora si vedono dal vivo e l'esito arriva nella finestra condivisa: il
+  // vecchio riquadro di testo si sovrapponeva alle animazioni, quindi non
+  // viene più mostrato. Il messaggio resta nella cronologia.
+  const box=$('businessOnlineResultNotice');
+  if(box)box.style.display='none';
  }
 
  async function subscribe(){
