@@ -2206,8 +2206,14 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
    if(movedPlayers.length){
     const movingPlayer=gameState.players[movedPlayers[movedPlayers.length-1]];
     if(movingPlayer)scrollToPlayerPawnDirectly(movingPlayer,true);
+    // [FIX SUONO] Anche le pedine degli avversari fanno il suono del passo.
+    try{if(typeof playSoundStep==='function')playSoundStep();}catch(_){}
    }
+   // [FIX AVVISO TURNO] Se il giocatore di turno ha già lanciato o si sta
+   // muovendo, l'avviso del turno non deve restare aperto.
+   if(!isMyTurn()&&(gameState.turnHasRolled||movedPlayers.length))hideStaleTurnPrompt(true);
    syncTurnModalForCurrentPlayer();
+   if(turnChanged){try{hideFxSpectator();}catch(_){}}
    if(turnChanged)setTimeout(()=>{if(!applyingRemote)syncTurnModalForCurrentPlayer();},220);
    if($('businessRoomStatus')){
     $('businessRoomStatus').textContent='Partita online sincronizzata · turno di '+(gameState.players?.[gameState.currentPlayerIndex]?.name||'giocatore');
@@ -2292,6 +2298,9 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
    .on('broadcast',{event:'game_ui_mirror'},payload=>{
     applyMirroredUI(payload?.payload);
    })
+   .on('broadcast',{event:'game_fx_mirror'},payload=>{
+    applyFx(payload?.payload);
+   })
    .on('broadcast',{event:'game_auction_action'},payload=>{
     handleRemoteAuctionAction(payload?.payload);
    })
@@ -2312,6 +2321,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
     if(!item||item.sender===userId)return;
     if(Number(item.turn)!==(Number(gameState?.turnNumber)||1)||Number(item.playerIndex)!==Number(gameState?.currentPlayerIndex))return;
     const face=document.getElementById('diceFaceNumeric');
+    hideStaleTurnPrompt(true);
     scrollToDiceDirectly(true);
     if(face)face.classList.add('rolling-dice-numeric');
     try{window.__d12Three?.start();}catch(_){}
@@ -2394,10 +2404,20 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   clearTimeout(window.__businessTurnToastTimer);
   window.__businessTurnToastTimer=setTimeout(()=>{if(toast)toast.style.display='none';},2000);
  }
+ function hideStaleTurnPrompt(silent){
+  const modal=$('eventModal');
+  if(!modal||modal.classList.contains('hidden'))return;
+  const h=$('eventModalContent')?.querySelector('h2');
+  if(!h||!/È IL TUO TURNO|È IL TURNO DI/i.test(h.textContent||''))return;
+  if(silent)remoteUiApplying=true;
+  modal.classList.add('hidden');modal.classList.remove('flex');
+  if(silent)setTimeout(()=>{remoteUiApplying=false;},0);
+ }
  function syncTurnModalForCurrentPlayer(){
   const modal=$('eventModal');
   const activePlayer=gameState?.players?.[gameState?.currentPlayerIndex];
   if(!room||!gameState?.gameStarted||!activePlayer||activePlayer.bankrupt)return;
+  if(Date.now()<(window.__businessStarterReplayUntil||0))return;
   const canAct=isMyTurn();
   // La chiave dipende solo dal turno: gli aggiornamenti intermedi non devono
   // far riapparire la notifica informativa ogni volta.
@@ -2439,18 +2459,11 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   if(!room?.id||lastShownStarterRoomId===room.id)return;
   const idx=Number(gameState?.starterChosenIndex);
   if(!Number.isInteger(idx)||idx<0||idx>=gameState.players.length)return;
-  const chosen=gameState.players[idx];
-  const modal=$('eventModal'),content=$('eventModalContent');
-  if(!modal||!content||!chosen)return;
   lastShownStarterRoomId=room.id;
-  modal.classList.remove('hidden');
-  modal.classList.add('flex');
-  content.innerHTML=`<h2 class="text-xl font-black text-amber-400 mb-2">🎰 ESTRAZIONE PRIMO GIOCATORE</h2><p class="text-slate-200 text-xs mb-3">Sorteggio condiviso della stanza</p><div class="slot-reel-box my-4 flex flex-col items-center justify-center min-h-[104px]"><div class="text-4xl mb-1">${esc(chosen.car?.icon||'🎲')}</div><div class="text-xl font-black" style="color:${esc(chosen.car?.color||'#fbbf24')}">${esc(chosen.name)}</div></div><div class="text-xs text-amber-300 font-bold">🎉 Inizia <b class="text-white">${esc(chosen.name)}</b>!</div>`;
-  setTimeout(()=>{
-   modal.classList.add('hidden');
-   modal.classList.remove('flex');
-   syncTurnModalForCurrentPlayer();
-  },1400);
+  // [FIX ESTRAZIONE] L'host ha già visto la slot; chi rientra a partita
+  // avviata non deve rivedere il sorteggio.
+  if(isHost()||(Number(gameState.turnNumber)||1)>1||gameState.turnHasRolled)return;
+  playStarterReplay(idx,()=>syncTurnModalForCurrentPlayer());
  }
 
  function applyRemote(row){
@@ -2633,6 +2646,25 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   window.__businessOnlineBotHook=true;
  }
 
+ // [FIX ESTRAZIONE] Riproduce sul dispositivo dell'ospite la stessa animazione
+ // della slot dell'host, fermandola sul giocatore già estratto.
+ let pendingMirrorDuringReplay=null;
+ function playStarterReplay(chosenIdx,done){
+  const n=gameState?.players?.length||0;
+  const finish=()=>{
+   window.__businessStarterReplayUntil=0;
+   if(typeof done==='function'){try{done(chosenIdx);}catch(e){console.warn(e);}}
+   if(pendingMirrorDuringReplay){const p=pendingMirrorDuringReplay;pendingMirrorDuringReplay=null;applyMirroredUI(p);}
+  };
+  if(typeof originalSlotAnim!=='function'||!n||chosenIdx<0||chosenIdx>=n){finish();return;}
+  window.__businessStarterReplayUntil=Date.now()+7000;
+  const realRandom=Math.random;
+  Math.random=()=>(chosenIdx+0.5)/n;
+  try{originalSlotAnim(()=>finish());}
+  catch(e){console.warn('Animazione estrazione non riuscita:',e);finish();}
+  finally{Math.random=realRandom;}
+ }
+
  // Avvolge runStarterSlotAnimation affinché l'estrazione iniziale sia condivisa e sincronizzata.
  if(typeof originalSlotAnim==='function'&&!window.__businessOnlineSlotHook){
   window.runStarterSlotAnimation=function(onStarterChosen){
@@ -2641,21 +2673,10 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
    }
    // Se lo stato remoto ha già estratto il primo giocatore, applica direttamente l'indice scelto.
    if(!isHost()&&Number.isInteger(gameState.starterChosenIndex)&&gameState.starterChosenIndex>=0&&gameState.starterChosenIndex<gameState.players.length){
-    const chosenIdx=gameState.starterChosenIndex;
-    const modal=$('eventModal');
-    const content=$('eventModalContent');
-    if(modal&&content){
-     modal.classList.remove('hidden');
-     modal.classList.add('flex');
-     const chosen=gameState.players[chosenIdx];
-     content.innerHTML=`<h2 class="text-xl font-black text-amber-400 mb-2">🎰 ESTRAZIONE PRIMO GIOCATORE</h2><p class="text-slate-200 text-xs mb-3">Sorteggio sincronizzato con il creatore della stanza...</p><div class="slot-reel-box my-4 flex flex-col items-center justify-center min-h-[104px]"><div class="text-4xl mb-1">${chosen.car.icon}</div><div class="text-xl font-black" style="color:${chosen.car.color}">${chosen.name}</div></div><div class="text-xs text-amber-300 font-bold">🎉 Inizia <b class="text-white">${chosen.name}</b>!</div>`;
-     setTimeout(()=>{
-      modal.classList.add('hidden');
-      modal.classList.remove('flex');
-      if(typeof onStarterChosen==='function')onStarterChosen(chosenIdx);
-     },700);
-     return;
-    }
+    // [FIX ESTRAZIONE] Anche gli ospiti vedono la slot girare, con lo stesso esito dell'host.
+    lastShownStarterRoomId=room.id;
+    playStarterReplay(gameState.starterChosenIndex,onStarterChosen);
+    return;
    }
 
    // L'host esegue il sorteggio e salva subito lo stato iniziale sincronizzato.
@@ -2695,6 +2716,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   // (più una breve coda per far arrivare la chiusura dell'ultima finestra).
   // Prima anche gli altri dispositivi ritrasmettevano la loro copia e
   // potevano nascondere o sostituire la finestra di chi stava giocando.
+  if(Date.now()<(window.__businessStarterReplayUntil||0))return;
   if(isMyTurn())window.__businessLastTurnOwnedAt=Date.now();
   else if(Date.now()-(window.__businessLastTurnOwnedAt||0)>3500)return;
   let overlays;
@@ -2789,6 +2811,8 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   // [FIX TURNO] Chi ha il turno mostra le proprie finestre: nessuna copia
   // arrivata da un altro dispositivo deve sovrascriverle.
   if(gameState?.gameStarted&&isMyTurn())return;
+  // Durante la slot di inizio partita le finestre in arrivo vengono mostrate subito dopo.
+  if(Date.now()<(window.__businessStarterReplayUntil||0)){pendingMirrorDuringReplay=packet;return;}
   remoteUiApplying=true;
   try{
    const auction=packet.auction||null;
@@ -2823,6 +2847,8 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
    packet.overlays.forEach(item=>{
     if(!item||item.missing)return;
     if(item.id==='eventModal'&&protectLocalAuction)return;
+    // La slot di inizio partita ogni dispositivo la riproduce da sé.
+    if(item.id==='eventModal'&&typeof item.html==='string'&&item.html.includes('ESTRAZIONE PRIMO GIOCATORE'))return;
     let el=$(item.id);
     if(item.skipTurnPrompt){
      if(el){const h=el.querySelector('#eventModalContent h2');if(h&&/È IL TUO TURNO/i.test(h.textContent||'')){el.classList.add('hidden');el.classList.remove('flex');}}
@@ -2967,6 +2993,87 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
   const recentlyEnded=window.__businessAuctionEndedAt&&Date.now()-window.__businessAuctionEndedAt<10000&&window.__businessAuctionAuthorityId===userId;
   if(localAuctionLive()||recentlyEnded){lastUiMirrorSignature='';broadcastMirroredUI(true);}
  },1500);
+ // [FIX ANIMAZIONI] Ruote (Borsa, Tasse, Asta) e controlli Carabinieri/Finanza:
+ // chi ha il turno le trasmette, gli altri le vedono dal vivo (pulsanti
+ // disattivati), con la ruota che gira e la sirena.
+ const fxOverlayIds=['wheelModalScreen','roadScreenModal','controlScreenModal'];
+ let fxTimer=null,fxSpectatorTimer=null,fxSpinTick=null;
+ const fxLastHtml={};
+ function fxHtmlWithoutRotation(html){return String(html||'').replace(/(<svg[^>]*id="wheelSvg"[^>]*?)\sstyle="[^"]*"/,'$1');}
+ function broadcastFx(){
+  if(!room?.id||!channel||!channelReady||!gameState?.gameStarted||!userId||applyingRemote)return;
+  if(!isMyTurn())return;
+  const items=fxOverlayIds.map(id=>{
+   const el=$(id);if(!el)return {id,missing:true};
+   return {id,className:el.className,html:el.innerHTML,rotation:id==='wheelModalScreen'?($('wheelSvg')?.style.transform||''):''};
+  });
+  channel.send({type:'broadcast',event:'game_fx_mirror',payload:{sender:userId,roomId:room.id,items}}).catch(()=>{});
+ }
+ function hideFxSpectator(){
+  fxOverlayIds.forEach(id=>{const el=$(id);if(el&&!el.classList.contains('hidden')){el.classList.add('hidden');el.classList.remove('flex');}});
+  try{playSoundSiren(false);}catch(_){}
+  clearInterval(fxSpinTick);
+ }
+ function applyFx(packet){
+  if(!packet||packet.sender===userId||String(packet.roomId)!==String(room?.id)||!Array.isArray(packet.items))return;
+  if(!gameState?.gameStarted||isMyTurn())return;
+  let anyVisible=false;
+  packet.items.forEach(item=>{
+   if(!item||item.missing)return;
+   const el=$(item.id);if(!el)return;
+   const wasHidden=el.classList.contains('hidden');
+   const visible=!String(item.className||'').split(/\s+/).includes('hidden');
+   el.className=item.className||'';
+   if(visible)anyVisible=true;
+   const plain=fxHtmlWithoutRotation(item.html);
+   if(fxLastHtml[item.id]!==plain||wasHidden&&visible){
+    fxLastHtml[item.id]=plain;
+    el.innerHTML=plain;
+    el.querySelectorAll('[onclick]').forEach(n=>n.removeAttribute('onclick'));
+    el.querySelectorAll('button').forEach(b=>{b.disabled=true;b.style.opacity='.55';b.style.pointerEvents='none';});
+    const cur=gameState.players?.[gameState.currentPlayerIndex];
+    const btn=el.querySelector('button');
+    if(btn&&cur)btn.textContent=item.id==='wheelModalScreen'?`🎡 Gira ${cur.name}…`:`👀 Decide ${cur.name}…`;
+    if(item.id==='wheelModalScreen'){const svg=el.querySelector('#wheelSvg');if(svg){svg.style.transition='none';svg.style.transform='rotate(0deg)';void svg.getBoundingClientRect();svg.style.transition='';}}
+   }
+   if(item.id==='wheelModalScreen'&&visible){
+    const svg=el.querySelector('#wheelSvg');
+    if(svg&&item.rotation&&svg.style.transform!==item.rotation){
+     svg.style.transform=item.rotation;
+     clearInterval(fxSpinTick);
+     if(!/rotate\(0deg\)/.test(item.rotation)){
+      try{fxSpinTick=setInterval(()=>{try{playSoundWheel();}catch(_){}},160);setTimeout(()=>clearInterval(fxSpinTick),2400);}catch(_){}
+     }
+    }
+   }
+   if(item.id==='roadScreenModal'){
+    if(visible&&wasHidden){try{playSoundSiren(true);}catch(_){}}
+   }
+  });
+  const sirenOn=packet.items.some(i=>i&&!i.missing&&(i.id==='roadScreenModal'||i.id==='controlScreenModal')&&!String(i.className||'').split(/\s+/).includes('hidden'));
+  if(!sirenOn){try{playSoundSiren(false);}catch(_){}}
+  clearTimeout(fxSpectatorTimer);
+  if(anyVisible)fxSpectatorTimer=setTimeout(hideFxSpectator,20000);
+ }
+ window.__businessHideFxSpectator=hideFxSpectator;
+ function startFxMirror(){
+  const observe=()=>{
+   fxOverlayIds.forEach(id=>{
+    const el=$(id);if(!el||el.__businessFxObserved)return;
+    el.__businessFxObserved=true;
+    new MutationObserver(()=>{
+     if(applyingRemote||!isMyTurn())return;
+     clearTimeout(fxTimer);
+     fxTimer=setTimeout(broadcastFx,35);
+    }).observe(el,{subtree:true,childList:true,attributes:true,characterData:true});
+   });
+  };
+  observe();
+  window.addEventListener('load',observe,{once:true});
+  setTimeout(observe,1500);
+ }
+ startFxMirror();
+
  function startUiMirror(){
   const observe=(send=true)=>{
    mirroredOverlayIds.forEach(id=>{
@@ -2992,6 +3099,7 @@ body.v30-bot-turn #classicDiceCenter{visibility:hidden!important;pointer-events:
  if(typeof originalHumanRollD12==='function'&&!window.__businessDiceStartHook){
   window.humanRollD12=function(){
    if(room&&gameState?.gameStarted&&!isMyTurn())return;
+   if(room&&gameState?.gameStarted)hideStaleTurnPrompt(false);
    const player=gameState?.players?.[gameState?.currentPlayerIndex];
    if(room&&gameState?.gameStarted&&isMyTurn()&&player&&!player.bankrupt&&!(player.inJailTurns||0)&&!gameState.isRolling&&!gameState.isBusy&&!gameState.turnHasRolled){
     if(typeof window.__businessBroadcastDiceStart==='function')window.__businessBroadcastDiceStart();
@@ -4603,7 +4711,7 @@ body.v30-bot-turn #wheelModalScreen button{visibility:hidden!important;pointer-e
 #boardGrid { margin-top: 105px !important; margin-bottom: 40px !important; }
 @media (max-height: 740px) { #boardGrid { margin-top: 85px !important; } }
 </style>
-\n<style id="user-card-effect-readability-cleanup">
+<style id="user-card-effect-readability-cleanup">
 .v17-card-effect{font-size:clamp(11px,1.05vw,14px)!important;line-height:1.35!important;overflow-y:auto!important;overflow-x:hidden!important;white-space:normal!important;max-height:100%!important;min-height:0!important;scrollbar-width:thin!important}
 #v22DrawOverlay .v22-effect{white-space:pre-wrap!important;overflow-y:auto!important;max-height:62vh!important;line-height:1.45!important;font-size:clamp(12px,1.2vw,15px)!important}
 #v22DrawOverlay #v22DrawCard{max-height:82vh!important;overflow:hidden!important}
@@ -6196,6 +6304,15 @@ function openNewOpportunityD12(player) {
 #allPlayersInventoryList>div>.wallet-player-properties-row{display:flex!important;flex-wrap:wrap!important;justify-content:flex-start!important;align-items:center!important;width:100%!important;}
 #allPlayersInventoryList>div>.wallet-player-properties-row>span{filter:saturate(1.05)!important;text-shadow:0 1px 2px #0005!important;}
 #allPlayersInventoryList>div>.wallet-player-mainline .wallet-player-stock-badge{border-width:1px!important;white-space:nowrap!important;}
+</style>
+<style id="fix-d12-carte-meta">
+/* [FIX D12 CARTE] Nelle carte Occasione/Rischio il D12 è dimezzato rispetto al dado del tabellone. */
+.d12-card-host #d12ThreeHost,#eventModalContent #d12ThreeHost{width:88px!important;height:88px!important;min-width:88px!important;min-height:88px!important;max-width:88px!important;max-height:88px!important;margin:0 auto!important}
+.d12-card-host{min-height:100px!important}
+@media(max-width:700px){
+ .d12-card-host #d12ThreeHost,#eventModalContent #d12ThreeHost{width:66px!important;height:66px!important;min-width:66px!important;min-height:66px!important;max-width:66px!important;max-height:66px!important}
+ .d12-card-host{min-height:78px!important}
+}
 </style>
 </body>
 <style id="actual-position-adjustment-2026-11-26">
